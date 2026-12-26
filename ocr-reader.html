@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>อ่านรูปด้วย AI — Careflow</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai+Looped:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:#f5f8fb;--field:#fff;--ink:#16313b;--sub:#425661;--line:#b6c6d1;--edge:#6f8593}
+@media(prefers-color-scheme:dark){:root{--bg:#0a1d26;--field:#112c37;--ink:#e6f4f7;--sub:#bdd3dc;--line:#426572;--edge:#678f9e}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0 auto;max-width:680px;padding:16px;background:var(--bg);color:var(--ink);font:15px/1.65 "Noto Sans Thai Looped","IBM Plex Sans Thai",sans-serif}
+h1{font-size:21px}small{color:var(--sub);font-size:13px}
+.card{background:var(--field);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:12px;display:grid;gap:8px}
+button,input{font:inherit;font-size:16px;min-height:48px;border-radius:12px;border:1px solid var(--edge);background:var(--field);color:var(--ink);padding:8px 12px;width:100%}
+.primary{background:#0f766e;border-color:#0f766e;color:#fff;font-weight:700}
+:focus-visible{outline:3px solid #0ea5e9}
+#thumbs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}#thumbs img{width:100%;border-radius:12px;display:block}#thumbs button{padding:4px}
+</style></head><body>
+<button type="button" onclick="close()">← ปิดหน้านี้</button><h1 id="title"></h1>
+<div class="card"><label for="key">Gemini API Key (ใส่ครั้งเดียว จำไว้ในเครื่องนี้)</label><input id="key" type="password" autocomplete="off"><p><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">ขอ API Key</a></p><button type="button" onclick="key.value='';localStorage.clear()">ลบคีย์ออกจากเครื่อง</button><p>รูปจะถูกส่งไป Google หากใช้คีย์ฟรี Google อาจนำข้อมูลไปปรับปรุงบริการ</p></div>
+<div class="card"><button type="button" onclick="cam.click()">📸 ถ่ายรูป</button><button type="button" onclick="pick.click()">เลือกจากเครื่อง</button>
+<input id="cam" type="file" accept="image/*" capture="environment" hidden><input id="pick" type="file" accept="image/*" multiple hidden>
+<div id="thumbs"></div><small>สูงสุด 6 รูป แตะรูปเพื่อลบ รูปจะถูกส่งไป Google ควรปิดชื่อและเลข HN</small></div>
+<button class="primary" id="go">อ่านด้วย AI</button><p id="msg" aria-live="polite"></p>
+<script>
+const APPOINTMENT_TYPES = ['ตรวจติดตามอาการ', 'ติดตามผลหลังเริ่มยา', 'ฟังผลตรวจเลือด', 'ฟังผลตรวจ / อ่านผล CT, MRI', 'ตรวจฟัน', 'ฉีดวัคซีน', 'นัดผ่าตัด / เตรียมผ่าตัด', 'นัดติดตามหลังผ่าตัด', 'ปรึกษาแพทย์เฉพาะทาง', 'นัดตรวจประจำปี', 'ตรวจเพิ่มเติม', 'อื่น ๆ'];
+const BEFORE_AFTER_MEAL_OPTIONS = ['ก่อนอาหาร', 'หลังอาหาร', 'พร้อมอาหาร'];
+const MODELS = ['gemini-flash-latest', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+const APPT_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    hospital: { type: "STRING", description: "ชื่อโรงพยาบาล/คลินิก มักอยู่หัวกระดาษพร้อมโลโก้" },
+    department: { type: "STRING", description: "แผนกที่นัด ถ้าไม่เห็นให้เว้นว่าง" },
+    doctor: { type: "STRING", description: "ชื่อแพทย์ ถ้าไม่เห็นให้เว้นว่าง" },
+    appointment_date: { type: "STRING", description: "วันที่นัด รูปแบบ YYYY-MM-DD (ค.ศ./Gregorian เท่านั้น) — ถ้าเอกสารเขียนปี พ.ศ. (เช่น 2569) ให้ลบ 543 ก่อนแปลงเป็น ค.ศ. เอง (2569-543=2026)" },
+    appointment_time: { type: "STRING", description: "เวลานัด รูปแบบ HH:MM 24 ชม. — ถ้าเอกสารแสดงเป็นช่วงเวลา (เช่น 7:00-7:30) ให้ใช้เวลาเริ่มต้นเท่านั้น" },
+    appointment_type: { type: "STRING", description: "หมวดหมู่ประเภทนัด เลือกจากรายการที่กำหนดให้เท่านั้นถ้ามั่นใจจริง ๆ ว่าตรง ไม่งั้นเว้นว่างไว้ ห้ามเดา" },
+    purpose: { type: "STRING", description: "จุดประสงค์ของการนัด (มักอยู่หลังคำว่า 'เพื่อ' หรือ 'For') สรุปสั้น ๆ" },
+    fasting_food: { type: "BOOLEAN", description: "true ถ้าเอกสารระบุชัดเจนว่าต้องงดอาหาร, false ถ้าระบุชัดว่าไม่ต้องงด, ถ้าไม่ได้พูดถึงเรื่องนี้เลยให้เว้น field นี้ไว้ (ห้ามเดาเป็น false)" },
+    fasting_water: { type: "BOOLEAN", description: "true ถ้าเอกสารระบุชัดเจนว่าต้องงดน้ำด้วย, false ถ้าระบุว่าดื่มน้ำเปล่าได้ตามปกติ, ถ้าไม่ได้พูดถึงเรื่องนี้เลยให้เว้น field นี้ไว้" },
+    fasting_hours_before: { type: "NUMBER", description: "จำนวนชั่วโมงที่ต้องงดก่อนถึงเวลานัด ถ้าเอกสารระบุไว้ตรง ๆ (เช่น 'งดอาหาร 12 ชั่วโมงก่อนมาเจาะเลือด' = 12) ถ้าไม่ได้ระบุเป็นตัวเลขชั่วโมงเว้นว่างไว้" },
+    fasting_instruction: { type: "STRING", description: "คัดลอกข้อความคำแนะนำเรื่องงดน้ำ/อาหารมาเกือบทั้งหมดตามที่เอกสารเขียนไว้" },
+    note: { type: "STRING", description: "หมายเหตุอื่น ๆ ที่ไม่เกี่ยวกับการงดน้ำ/อาหาร เช่น รหัสการตรวจ Lab (เช่น SSO HT, FBS, Tg), เบอร์ติดต่อเปลี่ยนนัด" }
+  },
+  required: ["appointment_date", "appointment_time", "hospital"]
+};
+
+const APPT_PROMPT = `คุณกำลังดูภาพ "บัตรนัด/ใบนัดหมาย (Appointment Card)" จากโรงพยาบาลในประเทศไทย อาจมีหลายภาพ (เช่น ด้านหน้า-ด้านหลังของใบเดียวกัน)
+- ให้รวมข้อมูลจากทุกภาพเป็นนัดหมายเดียวกัน แล้วดึงข้อมูลออกมาเป็น JSON ตาม schema ที่กำหนด
+- ปีที่แสดงบนใบนัดไทยส่วนใหญ่เป็นปี พ.ศ. (พุทธศักราช) เช่น "69" หรือ "2569" ให้ลบ 543 แปลงเป็น ค.ศ. เองก่อนตอบ (2569 - 543 = 2026) ห้ามตอบเป็นปี พ.ศ. เด็ดขาด
+- appointment_type: เลือกจากรายการนี้เท่านั้นถ้ามั่นใจจริง ๆ ว่าตรงกับจุดประสงค์การนัด: ${JSON.stringify(APPOINTMENT_TYPES)} — ถ้าไม่มีอันไหนตรงหรือไม่มั่นใจ ให้เว้นว่างไว้ให้ผู้ใช้เลือกเอง ห้ามเดา
+- fasting_food / fasting_water: อ่านให้ละเอียด บางใบนัดเขียนแบบ "ดื่มน้ำเปล่าได้ งดอาหาร" ซึ่งหมายถึง fasting_food=true แต่ fasting_water=false (เพราะน้ำเปล่าดื่มได้ ไม่ต้องงด) อย่าสับสน
+- fasting_hours_before: ถ้าเอกสารระบุจำนวนชั่วโมงที่ต้องงดไว้ชัดเจน (เช่น "งดอาหาร 12 ชั่วโมงก่อนมาเจาะเลือด") ให้ใส่ตัวเลขนั้น ระบบจะคำนวณเวลาที่ต้องเริ่มงดเองจากตัวเลขนี้ร่วมกับวันเวลานัด ไม่ต้องคำนวณเวลาที่แน่นอนเอง แค่ดึงจำนวนชั่วโมงออกมาก็พอ
+- ห้ามเดาข้อมูลที่ไม่ปรากฏในภาพเด็ดขาด เว้นว่างไว้ดีกว่าเดา โดยเฉพาะเรื่องงดน้ำ/งดอาหารซึ่งมีผลต่อสุขภาพ
+ตอบกลับเป็น JSON เท่านั้น`;
+const MED_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    medicine_name: { type: "STRING", description: "ชื่อยาตามที่พิมพ์บนฉลาก (ภาษาอังกฤษหรือไทยตามที่เห็น) รวมรหัส/รุ่นถ้ามี เช่น 'diagest D6 tab'" },
+    strength: { type: "STRING", description: "ขนาดความแรงของยา เช่น '500 มก.' — ถ้าฉลากไม่ได้ระบุตัวเลขความแรงแยกไว้ (มีแต่ชื่อยากับจำนวนเม็ด) ให้เว้นว่าง" },
+    dosage: { type: "STRING", description: "วิธีใช้ต่อครั้ง เช่น 'รับประทานครั้งละ 1 เม็ด'" },
+    frequency: { type: "STRING", description: "ความถี่ในการใช้ เช่น 'วันละ 2 ครั้ง เช้า-เย็น'" },
+    before_after_meal: { type: "STRING", description: `เลือกจาก ${JSON.stringify(BEFORE_AFTER_MEAL_OPTIONS)} เท่านั้นถ้าฉลากระบุความสัมพันธ์กับมื้ออาหารชัดเจน (ก่อน/หลัง/พร้อมอาหาร) ถ้าฉลากบอกแค่ช่วงเวลาของวัน (เช่น เช้า-เย็น) โดยไม่ได้พูดถึงมื้ออาหาร ให้เว้นว่างไว้` },
+    quantity: { type: "NUMBER", description: "จำนวนเม็ด/หน่วยทั้งหมดที่จ่ายมา เช่น 20" },
+    start_date: { type: "STRING", description: "วันที่ที่ระบุบนฉลาก (วันที่จ่ายยา) แปลงเป็นรูปแบบ YYYY-MM-DD (ค.ศ.) — ถ้าเอกสารเขียนปี พ.ศ. ให้ลบ 543 ก่อนแปลง ถ้าเขียนเป็น ค.ศ. อยู่แล้วใช้ตรง ๆ ได้เลย" },
+    note: { type: "STRING", description: "ข้อความส่วนล่างของฉลากที่ไม่ใช่วิธีใช้/ความถี่/ก่อน-หลังอาหาร เช่น สรรพคุณของยา (เช่น 'ยาลดระดับไขมันในเลือด'), คำแนะนำการเก็บรักษา (เช่น 'เก็บยานี้พ้นแสง'), คำเตือน/อาการที่ต้องพบแพทย์ (เช่น 'หากปวดกล้ามเนื้อโดยไม่ทราบสาเหตุ ให้มาพบแพทย์') — ให้แยกแต่ละประโยค/แต่ละบรรทัดที่ขึ้นบรรทัดใหม่บนฉลากจริงด้วยเครื่องหมายขึ้นบรรทัดใหม่ (\\n) ตามที่ปรากฏบนฉลาก ไม่ต้องรวมเป็นย่อหน้าเดียว ถ้าฉลากไม่มีข้อความส่วนนี้ให้เว้นว่าง" }
+  },
+  required: ["medicine_name"]
+};
+
+const MED_PROMPT = `คุณกำลังดูภาพ "ฉลากยา" ที่ติดอยู่บนซองยาจากโรงพยาบาล/ร้านขายยาในประเทศไทย อาจมีหลายภาพของฉลากเดียวกัน (มุมต่างกัน) ให้รวมเป็นรายการยาเดียวกัน แล้วดึงข้อมูลออกมาเป็น JSON ตาม schema ที่กำหนด
+- medicine_name: ใช้ชื่อยาตามที่พิมพ์บนฉลากเป๊ะ ๆ ไม่ต้องแปลหรือขยายความ
+- ปีบนฉลากอาจเป็น พ.ศ. หรือ ค.ศ. ก็ได้ขึ้นกับโรงพยาบาล ให้สังเกตบริบท (ปี พ.ศ. ของไทยตอนนี้อยู่ช่วง 2567-2570, ถ้าตัวเลขปีที่เห็นมากกว่า 2500 แสดงว่าเป็น พ.ศ. ให้ลบ 543 แปลงเป็น ค.ศ. ก่อนตอบเสมอ)
+- ห้ามเอาข้อความเกี่ยวกับ "อายุยาหลังเปิดใช้" (shelf life) มาใส่ผิดที่ผิดทางเป็นวันที่เริ่มใช้หรือวันหมดอายุการรักษาเด็ดขาด สองเรื่องนี้ไม่เหมือนกัน
+- เพิ่ม v1.54 (ตามที่ผู้ใช้ขอ): ฉลากยาส่วนล่างมักมีข้อความเพิ่มเติมนอกเหนือจากวิธีใช้ เช่น สรรพคุณของยา
+  (ตัวอย่าง "ยาลดระดับไขมันในเลือด"), วิธีเก็บรักษา (ตัวอย่าง "เก็บยานี้พ้นแสง"), และคำเตือน/อาการที่ต้อง
+  พบแพทย์ (ตัวอย่าง "หากปวดกล้ามเนื้อโดยไม่ทราบสาเหตุ ให้มาพบแพทย์") ให้ดึงข้อความช่วงนี้ทั้งหมดมาใส่ใน
+  "note" โดยแยกแต่ละบรรทัดตามที่ขึ้นบรรทัดใหม่จริงบนฉลาก (คั่นด้วย \\n) ห้ามรวมทุกอย่างเป็นประโยคเดียวยาว ๆ
+  และห้ามเอาวิธีใช้/ความถี่/ก่อน-หลังอาหาร (ที่ใส่ใน dosage/frequency/before_after_meal ไปแล้ว) มาใส่ซ้ำใน note
+- ห้ามเดาข้อมูลที่ไม่ปรากฏในภาพเด็ดขาด เว้นว่างไว้ดีกว่าเดา
+ตอบกลับเป็น JSON เท่านั้น`;
+
+
+const $=id=>document.getElementById(id),q=new URLSearchParams(location.search),med=q.get('doc')==='med',origin=q.get('o')||'';
+let pics=[];
+$('title').textContent=med?'อ่านฉลากยา':'อ่านใบนัด';
+try{$('key').value=localStorage.getItem('gemini_api_key')||''}catch(_){}
+const say=t=>$('msg').textContent=t;
+const shrink=file=>new Promise((ok,no)=>{const im=new Image,u=URL.createObjectURL(file);im.onload=()=>{const k=Math.min(1,1280/Math.max(im.width,im.height)),c=document.createElement('canvas');c.width=im.width*k;c.height=im.height*k;const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(u);ok(c.toDataURL('image/jpeg',.7))};im.onerror=no;im.src=u});
+function draw(){$('thumbs').textContent='';pics.forEach((u,i)=>{const b=document.createElement('button'),im=new Image;b.type='button';im.src=u;im.alt='ลบรูปที่ '+(i+1);b.append(im);b.onclick=()=>{if(confirm('ลบรูปนี้?')){pics.splice(i,1);draw()}};$('thumbs').append(b)})}
+$('cam').onchange=$('pick').onchange=async e=>{const files=[...e.target.files];e.target.value='';for(const f of files){if(pics.length>=6){say('แนบได้สูงสุด 6 รูป');break}try{pics.push(await shrink(f))}catch(_){say('เปิดรูปไม่ได้')}}draw()};
+async function read(key){
+  const parts=pics.map(u=>({inlineData:{mimeType:'image/jpeg',data:u.split(',')[1]}}));parts.push({text:med?MED_PROMPT:APPT_PROMPT});
+  const body=JSON.stringify({contents:[{parts}],generationConfig:{responseMimeType:'application/json',responseSchema:med?MED_SCHEMA:APPT_SCHEMA}});
+  let code=0;
+  for(const model of MODELS){try{
+    const res=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},body,signal:AbortSignal.timeout(60000)});
+    code=res.status;
+    if(res.ok)return JSON.parse((await res.json()).candidates[0].content.parts.map(p=>p.text||'').join(''));
+    if(code===401||code===403)break;
+  }catch(e){console.warn(model,e)}}
+  throw new Error(code===429?'โควตา AI เต็ม รอสักครู่แล้วลองใหม่':code===401||code===403?'Gemini API Key ใช้ไม่ได้':'AI อ่านไม่สำเร็จ ลองใหม่อีกครั้ง'+(code?' ('+code+')':''));
+}
+$('go').onclick=async()=>{
+  const key=$('key').value.trim();
+  if(!opener||!/^https:\/\/[\w-]+\.googleusercontent\.com$/.test(origin))return say('กรุณาเปิดหน้านี้จากปุ่มในแอป Careflow');
+  if(!key)return say('กรุณาใส่ Gemini API Key');
+  if(!pics.length)return say('กรุณาถ่ายหรือเลือกรูปก่อน');
+  try{localStorage.setItem('gemini_api_key',key)}catch(_){}
+  $('go').disabled=true;say('⏳ AI กำลังอ่าน…');
+  try{const data=await read(key);opener.postMessage({session:q.get('session'),data,images:pics},origin);say('ส่งผลกลับไปที่แอปแล้ว ปิดหน้านี้ได้');close()}
+  catch(e){say(e.message);$('go').disabled=false}
+};
+</script></body></html>
